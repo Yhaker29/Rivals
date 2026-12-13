@@ -1,8 +1,10 @@
 # Rivals Duel — 2D дуель проти бота на великій карті зі стінами та «туманом війни».
-# Запуск: pip install pygame ; python rivals_game.py
-# Керування: WASD — рух, миша — приціл, ЛКМ — стріляти, Q/E — змінити зброю, R — рестарт,
-#            Esc — вихід (з підтвердженням)
-import math, random, sys
+# Запуск: pip install pygame opencv-python numpy ; python rivals_game.py
+#         (opencv-python і numpy потрібні лише для кнопки «Запис»)
+# Керування: WASD — рух, миша — приціл, ЛКМ — стріляти, Q/E — змінити зброю,
+#            R — перезарядити (після програшу — зіграти ще), T — рестарт матчу, F — аптечка,
+#            кнопка «Запис» угорі справа — запис сутички, Esc — вихід (з підтвердженням)
+import math, random, sys, os, time, shutil, tempfile
 from collections import deque
 import pygame
 
@@ -33,6 +35,15 @@ WEAPONS = {
     "Shotgun":       dict(dmg=9,  cd=0.90, pellets=9, spread=8.0, speed=800, range=320,  price=70),
     "Sniper":        dict(dmg=50, cd=1.50, pellets=1, spread=0.0, speed=1600, range=3000, price=100),
 }
+# Магазин (скільки патронів) і час перезарядки в секундах для кожної зброї
+MAGS = {
+    "Assault Rifle": (30, 1.6), "Handgun": (12, 1.0), "Uzi": (32, 1.5), "Revolver": (6, 1.8),
+    "Shorty": (4, 1.6), "Burst Rifle": (18, 1.6), "Shotgun": (6, 2.0), "Sniper": (4, 2.0),
+}
+for _n, (_m, _r) in MAGS.items():
+    WEAPONS[_n]["mag"] = _m
+    WEAPONS[_n]["reload"] = _r
+
 # Наскільки повільніше стріляє гравець (1.0 = без змін, більше = повільніше). Бот стріляє так само.
 PLAYER_SLOWDOWN = 1.8
 BOT_AIM_ERROR = 6.0       # похибка прицілу бота в градусах (менше = точніший)
@@ -248,6 +259,137 @@ dist_field = None
 path_timer = 0.0
 bot_timer = 0.0
 strafe = 1
+ammo = {n: w["mag"] for n, w in WEAPONS.items()}   # патрони в магазині кожної зброї
+reload_t = 0.0                                      # скільки секунд лишилось до кінця перезарядки
+
+# ---- запис відео
+REC_FPS = 30
+REC_RECT = pygame.Rect(W - 170, 10, 160, 40)        # кнопка «Запис»
+recording = False
+rec_writer = None
+rec_path = None
+rec_start = 0.0
+rec_written = 0
+rec_save_pending = False                            # запис треба зупинити й зберегти (хтось набрав 5 очок)
+rec_msg = ""
+rec_msg_t = 0.0
+_cv2 = _np = None
+
+def start_reload():
+    global reload_t
+    name = owned_guns[cur]
+    if reload_t <= 0 and ammo[name] < WEAPONS[name]["mag"]:
+        reload_t = WEAPONS[name]["reload"]
+
+def show_rec_msg(text):
+    global rec_msg, rec_msg_t
+    rec_msg, rec_msg_t = text, 5.0
+
+def start_recording():
+    global recording, rec_writer, rec_path, rec_start, rec_written, _cv2, _np
+    try:
+        import cv2, numpy
+        _cv2, _np = cv2, numpy
+    except ImportError:
+        show_rec_msg("Для запису: pip install opencv-python numpy")
+        return
+    fd, path = tempfile.mkstemp(suffix=".mp4")
+    os.close(fd)
+    writer = _cv2.VideoWriter(path, _cv2.VideoWriter_fourcc(*"mp4v"), REC_FPS, (W, H))
+    if not writer.isOpened():
+        show_rec_msg("Не вдалося почати запис")
+        return
+    rec_writer, rec_path = writer, path
+    rec_start, rec_written = time.time(), 0
+    recording = True
+
+def capture_frame():
+    """Записує поточний кадр екрана (кадри дублюються, щоб відео йшло в реальному часі)."""
+    global rec_written
+    due = int((time.time() - rec_start) * REC_FPS) + 1 - rec_written
+    if due <= 0:
+        return
+    due = min(due, 3)
+    frame = _np.transpose(pygame.surfarray.array3d(screen), (1, 0, 2))
+    frame = _cv2.cvtColor(frame, _cv2.COLOR_RGB2BGR)
+    for _ in range(due):
+        rec_writer.write(frame)
+    rec_written += due
+
+def ask_save_path():
+    """Вікно «Зберегти як» (провідник). На час діалогу гра виходить з повного екрана."""
+    global screen
+    name = time.strftime("rivals_%Y%m%d_%H%M%S.mp4")
+    dest = None
+    try:
+        pygame.event.pump()
+        screen = pygame.display.set_mode((W, H), pygame.SCALED)
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        dest = filedialog.asksaveasfilename(parent=root, title="Зберегти запис сутички",
+                                            defaultextension=".mp4", initialfile=name,
+                                            filetypes=[("MP4 відео", "*.mp4")])
+        root.destroy()
+    except Exception:
+        dest = os.path.abspath(name)          # якщо діалог недоступний — зберігаємо поруч із грою
+    try:
+        screen = pygame.display.set_mode((W, H), pygame.FULLSCREEN | pygame.SCALED)
+    except pygame.error:
+        screen = pygame.display.set_mode((W, H), pygame.FULLSCREEN)
+    pygame.event.clear()
+    return dest
+
+def stop_recording_and_save():
+    global recording, rec_writer, rec_path
+    recording = False
+    if rec_writer is not None:
+        rec_writer.release()
+        rec_writer = None
+    path, rec_path = rec_path, None
+    if not path or not os.path.exists(path):
+        return
+    dest = ask_save_path()
+    if dest:
+        try:
+            shutil.move(path, dest)
+            show_rec_msg("Запис збережено: " + os.path.basename(dest))
+            return
+        except OSError:
+            show_rec_msg("Не вдалося зберегти запис")
+    else:
+        show_rec_msg("Запис не збережено")
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+def toggle_recording():
+    if recording:
+        stop_recording_and_save()
+    else:
+        start_recording()
+
+def draw_rec_button():
+    hover = REC_RECT.collidepoint(pygame.mouse.get_pos())
+    pygame.draw.rect(screen, (30, 34, 50) if hover else (14, 16, 24), REC_RECT, border_radius=10)
+    pygame.draw.rect(screen, (255, 60, 60) if recording else (150, 150, 160), REC_RECT, 2, border_radius=10)
+    cy = REC_RECT.centery
+    if recording:
+        secs = int(time.time() - rec_start)
+        label = f"Запис {secs // 60:02d}:{secs % 60:02d}"
+        if int(time.time() * 2) % 2 == 0:
+            pygame.draw.circle(screen, (255, 60, 60), (REC_RECT.x + 22, cy), 8)
+    else:
+        label = "Запис"
+        pygame.draw.circle(screen, (255, 60, 60), (REC_RECT.x + 22, cy), 8)
+    t = small.render(label, True, (255, 255, 255))
+    screen.blit(t, (REC_RECT.x + 40, cy - t.get_height() / 2))
+    if rec_msg_t > 0:
+        m = small.render(rec_msg, True, (255, 220, 120))
+        screen.blit(m, (W - 10 - m.get_width(), REC_RECT.bottom + 8))
 
 def has_los(a, b):
     return not segment_hits_wall(a, b)
@@ -314,15 +456,19 @@ def draw_confirm():
 
 def shoot(f, aim, gun, dmg_mult=1.0, cd_mult=1.0):
     if f.cd > 0 or confirm_exit:
-        return
+        return False
     for _ in range(gun["pellets"]):
         d = aim.rotate(random.uniform(-gun["spread"], gun["spread"]))
         bullets.append(Bullet(f.pos + aim * 24, d, f, gun["dmg"] * dmg_mult, gun["speed"], gun["range"]))
     f.cd = gun["cd"] * cd_mult
+    return True
 
 def new_round():
-    global path_timer, pickups
+    global path_timer, pickups, reload_t
     player.respawn(); bot.respawn(); bullets.clear()
+    reload_t = 0.0
+    for n, w in WEAPONS.items():
+        ammo[n] = w["mag"]
     path_timer = 0.0
     pickups = [pygame.Vector2(p) for p in MEDKIT_SPOTS]
 
@@ -371,7 +517,7 @@ def draw_world(cam):
 CENTER = pygame.Vector2(W / 2, H / 2)
 
 while True:
-    dt = clock.tick(60) / 1000
+    dt = min(clock.tick(60) / 1000, 0.05)
     for e in pygame.event.get():
         if e.type == pygame.QUIT:
             pygame.quit(); sys.exit()
@@ -399,13 +545,20 @@ while True:
                         buy(i)
         elif state == "play" and e.type == pygame.KEYDOWN:
             if e.key == pygame.K_r:
+                if winner:
+                    restart()                # після програшу R — зіграти ще
+                elif round_timer <= 0:
+                    start_reload()           # у бою R — перезарядити
+            elif e.key == pygame.K_t:
                 restart()
             elif e.key == pygame.K_q:
-                cur = (cur - 1) % len(owned_guns)
+                cur = (cur - 1) % len(owned_guns); reload_t = 0.0
             elif e.key == pygame.K_e:
-                cur = (cur + 1) % len(owned_guns)
+                cur = (cur + 1) % len(owned_guns); reload_t = 0.0
             elif e.key == pygame.K_f:
                 use_medkit()
+        elif state == "play" and e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and REC_RECT.collidepoint(e.pos):
+            toggle_recording()
 
     if confirm_exit:
         dt = 0.0
@@ -474,10 +627,20 @@ while True:
         mv = pygame.Vector2(keys[pygame.K_d] - keys[pygame.K_a], keys[pygame.K_s] - keys[pygame.K_w])
         if mv.length() > 0:
             move(player, mv.normalize() * (320 if "speed" in owned else 260) * dt)
-        if pygame.mouse.get_pressed()[0]:
-            shoot(player, p_aim, WEAPONS[owned_guns[cur]],
-                  1.5 if "damage" in owned else 1.0,
-                  PLAYER_SLOWDOWN * (0.6 if "rate" in owned else 1.0))
+        gname = owned_guns[cur]
+        gun = WEAPONS[gname]
+        if reload_t > 0:
+            reload_t -= dt
+            if reload_t <= 0:
+                reload_t = 0.0
+                ammo[gname] = gun["mag"]
+        elif ammo[gname] <= 0:
+            start_reload()                   # патрони закінчились — перезарядка автоматично
+        elif pygame.mouse.get_pressed()[0] and not REC_RECT.collidepoint(pygame.mouse.get_pos()):
+            if shoot(player, p_aim, gun,
+                     1.5 if "damage" in owned else 1.0,
+                     PLAYER_SLOWDOWN * (0.6 if "rate" in owned else 1.0)):
+                ammo[gname] -= 1
 
         # ----- Бот: ходить по карті за гравцем, бачить його тільки без стін між ними -----
         los = has_los(bot.pos, player.pos)
@@ -533,6 +696,7 @@ while True:
                     if b.owner.kills >= KILLS_TO_WIN:
                         winner = "ТИ ПЕРЕМІГ!" if b.owner is player else "ТИ ПРОГРАВ!"
                         win_timer = 2.5
+                        rec_save_pending = recording
                     else:
                         round_msg = "Раунд виграно!" if b.owner is player else "Раунд програно!"
                         round_timer = 2.0
@@ -571,6 +735,24 @@ while True:
     screen.blit(small.render(f"x{medkits}   F", True, (255, 255, 255) if medkits > 0 else (130, 130, 140)),
                 (mp.x + 18, mp.bottom - 28))
 
+    # патрони
+    gname = owned_guns[cur]
+    ap = pygame.Rect(305, H - 135, 150, 90)
+    pygame.draw.rect(screen, (14, 16, 24), ap, border_radius=12)
+    pygame.draw.rect(screen, (255, 200, 60) if reload_t <= 0 else (255, 120, 60), ap, 2, border_radius=12)
+    if reload_t > 0:
+        t = small.render("Перезарядка...", True, (255, 160, 90))
+        screen.blit(t, (ap.x + 14, ap.y + 16))
+        frac = 1 - reload_t / WEAPONS[gname]["reload"]
+        pygame.draw.rect(screen, (60, 60, 60), (ap.x + 14, ap.y + 52, ap.w - 28, 12), border_radius=5)
+        pygame.draw.rect(screen, (255, 160, 90), (ap.x + 14, ap.y + 52, (ap.w - 28) * frac, 12), border_radius=5)
+    else:
+        n = ammo[gname]
+        t = banner_font.render(str(n), True, (255, 255, 255) if n > 0 else (255, 80, 80))
+        screen.blit(t, (ap.x + 14, ap.y + 6))
+        screen.blit(small.render(f"/ {WEAPONS[gname]['mag']}", True, (180, 180, 190)), (ap.x + 14 + t.get_width() + 6, ap.y + 24))
+        screen.blit(small.render("R — перезарядка", True, (150, 150, 160)), (ap.x + 14, ap.bottom - 30))
+
     if round_msg:
         t = banner_font.render(round_msg, True, (255, 255, 255))
         box = pygame.Rect(0, 0, t.get_width() + 60, t.get_height() + 20)
@@ -589,5 +771,13 @@ while True:
         screen.blit(sc, sc.get_rect(center=(panel.centerx, panel.y + 150)))
         r = font.render("Зараз відкриється магазин..." if winner == "ТИ ПЕРЕМІГ!" else "Натисни R, щоб зіграти ще", True, (200, 200, 200))
         screen.blit(r, r.get_rect(center=(panel.centerx, panel.y + 225)))
+    if rec_msg_t > 0:
+        rec_msg_t -= dt
+    if recording:
+        capture_frame()                         # у відео потрапляє гра без кнопки та вікна виходу
+    draw_rec_button()
     draw_confirm()
     pygame.display.flip()
+    if rec_save_pending:                        # хтось набрав 5 очок — зупиняємо запис і питаємо, куди зберегти
+        rec_save_pending = False
+        stop_recording_and_save()
