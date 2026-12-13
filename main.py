@@ -3,14 +3,16 @@
 #         (opencv-python і numpy потрібні лише для кнопки «Запис»)
 # Керування: WASD — рух, миша — приціл, ЛКМ — стріляти, Q/E — змінити зброю,
 #            R — перезарядити (після програшу — зіграти ще), T — рестарт матчу, F — аптечка,
-#            кнопка «Запис» угорі справа — запис сутички, Esc — вихід (з підтвердженням)
-import math, random, sys, os, time, shutil, tempfile
+#            кнопка «Запис» угорі справа — запис сутички,
+#            Esc — пауза (гучність звуків, режими гри, вихід з гри)
+import math, random, sys, os, time, shutil, tempfile, array
 from collections import deque
 import pygame
 
 W, H = 1280, 720          # розмір екрана
 WW, WH = 3200, 2000       # розмір карти
-KILLS_TO_WIN = 5
+kills_to_win = 5
+pygame.mixer.pre_init(22050, -16, 1, 512)
 pygame.init()
 try:
     screen = pygame.display.set_mode((W, H), pygame.FULLSCREEN | pygame.SCALED)
@@ -23,6 +25,85 @@ small = pygame.font.SysFont("arial", 20)
 big = pygame.font.SysFont("arial", 56, bold=True)
 logo_font = pygame.font.SysFont("arial", 120, bold=True)
 banner_font = pygame.font.SysFont("arial", 44, bold=True)
+tag_font = pygame.font.SysFont("arial", 15, bold=True)
+
+# ---------------- Звуки (створюються кодом, окремих файлів не треба) ----------------
+SOUND_OK = False
+snds = {}
+volume = 0.7                 # загальна гучність 0..1 (змінюється в меню паузи)
+RATE, CH = 22050, 1
+
+def _tone(dur, f0, f1=None, wave="sine", noise=0.0, vol=0.5, decay=5.0, delay=0.0):
+    """Повертає список семплів: тон, що змінює частоту f0 -> f1, з шумом і затуханням."""
+    f1 = f0 if f1 is None else f1
+    n = int(RATE * dur)
+    out = [0] * int(RATE * delay)
+    ph = 0.0
+    for i in range(n):
+        t = i / n
+        ph += 2 * math.pi * (f0 + (f1 - f0) * t) / RATE
+        v = math.sin(ph) if wave == "sine" else (1.0 if math.sin(ph) > 0 else -1.0)
+        v = v * (1 - noise) + random.uniform(-1, 1) * noise
+        out.append(int(max(-1.0, min(1.0, v * math.exp(-decay * t) * vol)) * 32767))
+    return out
+
+def _mix(*parts):
+    n = max(len(q) for q in parts)
+    out = [0] * n
+    for q in parts:
+        for i, v in enumerate(q):
+            out[i] += v
+    return [max(-32767, min(32767, v)) for v in out]
+
+def _snd(samples):
+    buf = array.array("h")
+    for v in samples:
+        buf.append(v)
+        if CH == 2:
+            buf.append(v)
+    return pygame.mixer.Sound(buffer=buf.tobytes())
+
+try:
+    _mi = pygame.mixer.get_init()
+    if _mi and _mi[1] == -16:
+        RATE, CH = _mi[0], _mi[2]
+        pygame.mixer.set_num_channels(24)
+        snds = {
+            "shoot_auto":    _snd(_mix(_tone(.10, 420, 110, noise=.55, vol=.5, decay=6), _tone(.10, 160, 60, vol=.35, decay=7))),
+            "shoot_pistol":  _snd(_mix(_tone(.12, 520, 140, noise=.5, vol=.55, decay=6), _tone(.10, 200, 70, vol=.3, decay=7))),
+            "shoot_heavy":   _snd(_mix(_tone(.28, 300, 50, noise=.45, vol=.75, decay=4.5), _tone(.2, 110, 40, vol=.5, decay=5))),
+            "shoot_shotgun": _snd(_mix(_tone(.35, 250, 45, noise=.75, vol=.8, decay=4), _tone(.25, 90, 35, vol=.5, decay=5))),
+            "shoot_sniper":  _snd(_mix(_tone(.5, 700, 60, noise=.4, vol=.85, decay=3.5), _tone(.4, 90, 30, vol=.6, decay=4))),
+            "hit":           _snd(_tone(.07, 900, 500, wave="square", vol=.22, decay=6)),
+            "hurt":          _snd(_tone(.18, 220, 70, wave="square", vol=.3, decay=5)),
+            "reload":        _snd(_mix(_tone(.05, 1800, 1200, noise=.7, vol=.4, decay=8),
+                                       _tone(.07, 900, 600, noise=.6, vol=.4, decay=8, delay=.3))),
+            "reload_done":   _snd(_mix(_tone(.06, 700, 500, noise=.5, vol=.45, decay=7), _tone(.12, 1200, 1200, vol=.2, decay=8, delay=.05))),
+            "pickup":        _snd(_tone(.15, 500, 900, vol=.3, decay=3)),
+            "heal":          _snd(_tone(.3, 400, 1000, vol=.35, decay=2.5)),
+            "click":         _snd(_tone(.04, 1200, 900, vol=.3, decay=8)),
+            "round_win":     _snd(_mix(_tone(.12, 523, 523, vol=.3, decay=3), _tone(.2, 784, 784, vol=.3, decay=3, delay=.12))),
+            "round_lose":    _snd(_mix(_tone(.12, 330, 330, vol=.3, decay=3), _tone(.25, 220, 220, vol=.3, decay=3, delay=.12))),
+            "win":           _snd(_mix(_tone(.14, 523, 523, vol=.3, decay=3), _tone(.14, 659, 659, vol=.3, decay=3, delay=.14),
+                                       _tone(.35, 784, 784, vol=.3, decay=3, delay=.28))),
+            "lose":          _snd(_mix(_tone(.16, 392, 392, vol=.3, decay=3), _tone(.16, 330, 330, vol=.3, decay=3, delay=.16),
+                                       _tone(.4, 262, 262, vol=.3, decay=3, delay=.32))),
+            "horde":         _snd(_mix(_tone(.8, 90, 35, vol=.8, decay=2.5), _tone(.8, 300, 60, noise=.5, vol=.5, decay=3))),
+        }
+        SOUND_OK = True
+except Exception:
+    SOUND_OK = False
+
+def play_sfx(name, vol=1.0):
+    if not SOUND_OK or volume <= 0 or name not in snds:
+        return
+    ch = snds[name].play()
+    if ch:
+        ch.set_volume(min(1.0, vol * volume))
+
+def dist_vol(d):
+    """Чим далі джерело звуку від гравця, тим тихіше."""
+    return max(0.1, 1 - d / 1600)
 
 # ---------------- Зброя (значення наближені до Rivals) ----------------
 WEAPONS = {
@@ -43,17 +124,40 @@ MAGS = {
 for _n, (_m, _r) in MAGS.items():
     WEAPONS[_n]["mag"] = _m
     WEAPONS[_n]["reload"] = _r
+GUN_SND = {"Assault Rifle": "shoot_auto", "Handgun": "shoot_pistol", "Uzi": "shoot_auto", "Revolver": "shoot_heavy",
+           "Shorty": "shoot_shotgun", "Burst Rifle": "shoot_auto", "Shotgun": "shoot_shotgun", "Sniper": "shoot_sniper"}
+for _n, _s in GUN_SND.items():
+    WEAPONS[_n]["snd"] = _s
 
 # Наскільки повільніше стріляє гравець (1.0 = без змін, більше = повільніше). Бот стріляє так само.
 PLAYER_SLOWDOWN = 1.8
-BOT_AIM_ERROR = 6.0       # похибка прицілу бота в градусах (менше = точніший)
-BOT_SPEED = 190           # швидкість бота
-BOT_FIGHT_DIST = 550      # з якої відстані бот починає стріляти
+
+# ---------------- Режими гри (вибираються в меню паузи) ----------------
+# ai — бот ходить і стріляє; boss — режим «6-7»; open — карта без стін;
+# speed — швидкість бота; aim_err — похибка прицілу (градуси); fight — з якої відстані стріляє;
+# bot_cd — множник перерви між пострілами (більше = рідше); bot_dmg — множник шкоди;
+# mag / reload — магазин бота і час його перезарядки
+MODES = {
+    "tutorial": dict(name="Навчання", desc="мішень не стріляє", kills=3, ai=False, boss=False, open=False,
+                     speed=0, aim_err=0, fight=0, bot_cd=1.8, bot_dmg=0.0, mag=30, reload=1.6),
+    "easy":     dict(name="Легкий", desc="повільний і неточний бот", kills=5, ai=True, boss=False, open=False,
+                     speed=140, aim_err=12, fight=450, bot_cd=2.6, bot_dmg=0.7, mag=15, reload=2.2),
+    "medium":   dict(name="Середній", desc="звичайний бот", kills=5, ai=True, boss=False, open=False,
+                     speed=190, aim_err=6, fight=550, bot_cd=1.8, bot_dmg=1.0, mag=30, reload=1.6),
+    "hard":     dict(name="Тяжкий (6-7)", desc="вижити проти орди 6-7, без стін", kills=0, ai=False, boss=True, open=True,
+                     speed=0, aim_err=0, fight=0, bot_cd=1.8, bot_dmg=0.0, mag=30, reload=1.6),
+}
+MODE_ORDER = ["tutorial", "easy", "medium", "hard"]
+SURVIVE_TIME = 45         # скільки секунд треба вижити в режимі 6-7
+MINION_SPEED = 175        # швидкість маленьких 6-7
+MINION_HP = 20
+MINION_DMG = 6            # шкода за дотик (раз на 0.5 с від кожного)
 
 # ---------------- Аптечки ----------------
 MEDKIT_HEAL = 50          # скільки HP лікує одна аптечка
 MEDKIT_MAX = 3            # скільки аптечок можна носити
 MEDKIT_SPOTS = [(1600, 500), (1600, 1500), (500, 1000), (2700, 1000)]   # де лежать на карті
+CLOSED_SPOTS = list(MEDKIT_SPOTS)
 
 # ---------------- Магазин ----------------
 SHOP = [
@@ -67,10 +171,7 @@ SHOP_KEYS = [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5,
 
 # ---------------- Карта: стіни (ліва половина + дзеркальна права) ----------------
 T = 40
-walls = [
-    pygame.Rect(0, 0, WW, T), pygame.Rect(0, WH - T, WW, T),    # верх, низ
-    pygame.Rect(0, 0, T, WH), pygame.Rect(WW - T, 0, T, WH),    # ліво, право
-]
+walls = []   # заповнюється в build_map()
 _left = [
     (800, 40, 40, 700), (800, 1060, 40, 900),                   # стіна кімнати зі входом посередині
     (1150, 300, 300, 40), (1150, 300, 40, 300),                 # укриття зверху
@@ -80,13 +181,6 @@ _left = [
     (1500, 850, 200, 300),                                      # блок у центрі
     (1500, 200, 200, 40), (1500, 1760, 200, 40),
 ]
-for x, y, w, h in _left:
-    r = pygame.Rect(x, y, w, h)
-    if r not in walls:
-        walls.append(r)
-    m = pygame.Rect(WW - (x + w), y, w, h)
-    if m not in walls:
-        walls.append(m)
 
 R = 18  # радіус бійця
 
@@ -105,6 +199,8 @@ def move(f, delta):
         f.pos[axis] += delta[axis]
         if hits_wall(f.pos):
             f.pos[axis] = old
+    f.pos.x = max(R, min(WW - R, f.pos.x))
+    f.pos.y = max(R, min(WH - R, f.pos.y))
 
 def segment_hits_wall(a, b):
     p0 = (int(a.x), int(a.y)); p1 = (int(b.x), int(b.y))
@@ -124,7 +220,42 @@ def _build_blocked():
             cell = pygame.Rect(c * CELL, r * CELL, CELL, CELL).inflate(48, 48)
             grid[r][c] = cell.collidelist(walls) != -1
     return grid
-blocked = _build_blocked()
+blocked = []
+map_open = False
+
+def build_map(open_map):
+    """Звичайна карта зі стінами або дуже велика відкрита карта без стін (режим 6-7)."""
+    global WW, WH, blocked, COLS, ROWS, MEDKIT_SPOTS, SPAWN_P, SPAWN_B, map_open, dist_field
+    map_open = open_map
+    dist_field = None
+    walls.clear()
+    if open_map:
+        WW, WH = 9000, 6000
+        cx, cy = WW / 2, WH / 2
+        SPAWN_P, SPAWN_B = (cx - 350, cy), (cx + 350, cy)
+        MEDKIT_SPOTS = [(cx - 900, cy), (cx + 900, cy), (cx, cy - 700), (cx, cy + 700),
+                        (cx - 500, cy + 400), (cx + 500, cy - 400)]
+        COLS, ROWS = WW // CELL, WH // CELL
+        blocked = []
+        return
+    WW, WH = 3200, 2000
+    walls.extend([
+        pygame.Rect(0, 0, WW, T), pygame.Rect(0, WH - T, WW, T),    # верх, низ
+        pygame.Rect(0, 0, T, WH), pygame.Rect(WW - T, 0, T, WH),    # ліво, право
+    ])
+    for x, y, w, h in _left:
+        r = pygame.Rect(x, y, w, h)
+        if r not in walls:
+            walls.append(r)
+        m = pygame.Rect(WW - (x + w), y, w, h)
+        if m not in walls:
+            walls.append(m)
+    COLS, ROWS = WW // CELL, WH // CELL
+    blocked = _build_blocked()
+    SPAWN_P, SPAWN_B = (300, WH / 2), (WW - 300, WH / 2)
+    MEDKIT_SPOTS = list(CLOSED_SPOTS)
+
+build_map(False)
 DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
 def build_dist(target):
@@ -224,9 +355,12 @@ class Fighter:
         self.hp = 100
         self.cd = 0.0
 
-    def draw(self, aim, cam):
+    def draw(self, aim, cam, label=None):
         p = self.pos - cam
         pygame.draw.circle(screen, self.color, p, R)
+        if label:
+            lt = tag_font.render(label, True, (255, 255, 255))
+            screen.blit(lt, lt.get_rect(center=(p.x, p.y)))
         pygame.draw.line(screen, (240, 240, 240), p, p + aim * 28, 6)
         pygame.draw.rect(screen, (60, 60, 60), (p.x - 25, p.y - 32, 50, 6))
         pygame.draw.rect(screen, (60, 220, 90), (p.x - 25, p.y - 32, 50 * max(0, self.hp) / 100, 6))
@@ -251,7 +385,7 @@ coins = 0
 owned = set()                                # куплені покращення
 owned_guns = ["Assault Rifle", "Handgun"]    # доступна зброя
 cur = 0                                      # індекс обраної зброї
-confirm_exit = False                         # відкрите вікно «Точно закрити гру?»
+paused = False                         # відкрите меню паузи
 medkits = 1                                  # аптечки гравця (F — використати)
 bot_medkits = 1
 pickups = []                                 # аптечки, що лежать на карті
@@ -261,6 +395,90 @@ bot_timer = 0.0
 strafe = 1
 ammo = {n: w["mag"] for n, w in WEAPONS.items()}   # патрони в магазині кожної зброї
 reload_t = 0.0                                      # скільки секунд лишилось до кінця перезарядки
+
+# ---- режими, орда 6-7
+mode = "medium"
+bp = MODES[mode]
+boss_hit = False                # у режимі 6-7: чи вже влучили в бота
+minions = []                    # маленькі 6-7
+minion_kills = 0
+survive_t = SURVIVE_TIME
+wave_t = 8.0
+hurt_t = 0.0                    # щоб звук «болю» не лунав щокадру
+bot_ammo = 30
+bot_reload_t = 0.0
+vol_drag = False                # повзунок гучності затиснуто мишею
+
+def set_volume(v):
+    global volume
+    volume = max(0.0, min(1.0, v))
+
+def pause_layout():
+    panel = pygame.Rect(0, 0, 720, 620)
+    panel.center = (W // 2, H // 2)
+    return dict(
+        panel=panel,
+        slider=pygame.Rect(panel.x + 80, panel.y + 150, panel.w - 160, 14),
+        modes=[(k, pygame.Rect(panel.x + 80, panel.y + 235 + i * 54, panel.w - 160, 46)) for i, k in enumerate(MODE_ORDER)],
+        resume=pygame.Rect(panel.x + 80, panel.bottom - 80, 270, 52),
+        quit=pygame.Rect(panel.right - 80 - 270, panel.bottom - 80, 270, 52),
+    )
+
+def set_mode(key):
+    global mode, state, paused
+    mode = key
+    state = "play"
+    paused = False
+    restart()
+    play_sfx("click")
+
+def handle_pause_event(e):
+    global paused, vol_drag
+    L = pause_layout()
+    if e.type == pygame.KEYDOWN:
+        if e.key == pygame.K_ESCAPE:
+            paused = False
+        elif e.key == pygame.K_LEFT:
+            set_volume(volume - 0.05); play_sfx("click")
+        elif e.key == pygame.K_RIGHT:
+            set_volume(volume + 0.05); play_sfx("click")
+    elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+        if L["slider"].inflate(0, 30).collidepoint(e.pos):
+            vol_drag = True
+            set_volume((e.pos[0] - L["slider"].x) / L["slider"].w)
+        elif L["resume"].collidepoint(e.pos):
+            paused = False
+            play_sfx("click")
+        elif L["quit"].collidepoint(e.pos):
+            pygame.quit(); sys.exit()           # кнопка «Вийти з гри»
+        else:
+            for key, rect in L["modes"]:
+                if rect.collidepoint(e.pos):
+                    set_mode(key)
+                    break
+    elif e.type == pygame.MOUSEMOTION and vol_drag:
+        set_volume((e.pos[0] - L["slider"].x) / L["slider"].w)
+    elif e.type == pygame.MOUSEBUTTONUP and e.button == 1 and vol_drag:
+        vol_drag = False
+        play_sfx("click")                        # звук для прикладу нової гучності
+
+def spawn_minions(n):
+    for _ in range(n):
+        ang = random.uniform(0, 2 * math.pi)
+        rad = random.uniform(220, 420)
+        x = max(R, min(WW - R, bot.pos.x + math.cos(ang) * rad))
+        y = max(R, min(WH - R, bot.pos.y + math.sin(ang) * rad))
+        m = Fighter(x, y, (170, 70, 230))
+        m.hp = MINION_HP
+        m.cd = random.uniform(0, 0.5)
+        minions.append(m)
+
+def end_match(player_won):
+    global winner, win_timer, rec_save_pending
+    winner = "ТИ ПЕРЕМІГ!" if player_won else "ТИ ПРОГРАВ!"
+    win_timer = 2.5
+    rec_save_pending = recording
+    play_sfx("win" if player_won else "lose")
 
 # ---- запис відео
 REC_FPS = 30
@@ -280,6 +498,7 @@ def start_reload():
     name = owned_guns[cur]
     if reload_t <= 0 and ammo[name] < WEAPONS[name]["mag"]:
         reload_t = WEAPONS[name]["reload"]
+        play_sfx("reload")
 
 def show_rec_msg(text):
     global rec_msg, rec_msg_t
@@ -433,49 +652,82 @@ def draw_medkit_icon(cx, cy, size):
 
 def use_medkit():
     global medkits
-    if medkits > 0 and player.hp < 100 and not winner and round_timer <= 0 and not confirm_exit:
+    if medkits > 0 and player.hp < 100 and not winner and round_timer <= 0 and not paused:
         player.hp = min(100, player.hp + MEDKIT_HEAL)
         medkits -= 1
+        play_sfx("heal")
 
-def draw_confirm():
-    if not confirm_exit:
+def draw_pause():
+    if not paused:
         return
+    L = pause_layout()
     veil = pygame.Surface((W, H), pygame.SRCALPHA)
-    veil.fill((0, 0, 0, 170))
+    veil.fill((0, 0, 0, 190))
     screen.blit(veil, (0, 0))
-    panel = pygame.Rect(0, 0, 560, 260)
-    panel.center = (W // 2, H // 2)
+    panel = L["panel"]
     pygame.draw.rect(screen, (10, 12, 20), panel, border_radius=18)
     pygame.draw.rect(screen, (255, 70, 70), panel, 4, border_radius=18)
-    t = banner_font.render("Точно закрити гру?", True, (255, 255, 255))
-    screen.blit(t, t.get_rect(center=(panel.centerx, panel.y + 70)))
-    yes = font.render("Esc — так, закрити гру", True, (255, 110, 110))
-    screen.blit(yes, yes.get_rect(center=(panel.centerx, panel.y + 150)))
-    no = font.render("Q — ні, скасувати", True, (130, 220, 150))
-    screen.blit(no, no.get_rect(center=(panel.centerx, panel.y + 195)))
+    t = big.render("ПАУЗА", True, (255, 255, 255))
+    screen.blit(t, t.get_rect(center=(panel.centerx, panel.y + 55)))
+    # гучність
+    t = font.render(f"Гучність звуків: {round(volume * 100)}%" + ("" if SOUND_OK else "  (звук недоступний)"), True, (220, 220, 230))
+    screen.blit(t, t.get_rect(center=(panel.centerx, panel.y + 120)))
+    sl = L["slider"]
+    pygame.draw.rect(screen, (60, 62, 76), sl, border_radius=7)
+    pygame.draw.rect(screen, (255, 70, 70), (sl.x, sl.y, sl.w * volume, sl.h), border_radius=7)
+    pygame.draw.circle(screen, (255, 255, 255), (int(sl.x + sl.w * volume), sl.centery), 13)
+    # режими
+    t = font.render("Режим гри", True, (220, 220, 230))
+    screen.blit(t, t.get_rect(center=(panel.centerx, panel.y + 205)))
+    mpos = pygame.mouse.get_pos()
+    for key, rect in L["modes"]:
+        active = key == mode
+        pygame.draw.rect(screen, (40, 46, 66) if rect.collidepoint(mpos) else (28, 32, 46), rect, border_radius=10)
+        pygame.draw.rect(screen, (90, 200, 110) if active else (255, 70, 70), rect, 3, border_radius=10)
+        name = font.render(MODES[key]["name"] + ("  ✔" if active else ""), True, (240, 240, 240))
+        screen.blit(name, (rect.x + 18, rect.centery - name.get_height() / 2))
+        d = small.render(MODES[key]["desc"], True, (150, 155, 170))
+        screen.blit(d, (rect.right - d.get_width() - 18, rect.centery - d.get_height() / 2))
+    # кнопки
+    for rect, text, col in ((L["resume"], "Продовжити (Esc)", (90, 200, 110)), (L["quit"], "Вийти з гри", (255, 90, 90))):
+        pygame.draw.rect(screen, (40, 46, 66) if rect.collidepoint(mpos) else (28, 32, 46), rect, border_radius=12)
+        pygame.draw.rect(screen, col, rect, 3, border_radius=12)
+        tt = font.render(text, True, col)
+        screen.blit(tt, tt.get_rect(center=rect.center))
 
 def shoot(f, aim, gun, dmg_mult=1.0, cd_mult=1.0):
-    if f.cd > 0 or confirm_exit:
+    if f.cd > 0 or paused:
         return False
     for _ in range(gun["pellets"]):
         d = aim.rotate(random.uniform(-gun["spread"], gun["spread"]))
         bullets.append(Bullet(f.pos + aim * 24, d, f, gun["dmg"] * dmg_mult, gun["speed"], gun["range"]))
     f.cd = gun["cd"] * cd_mult
+    play_sfx(gun.get("snd", "shoot_auto"), 1.0 if f is player else dist_vol(f.pos.distance_to(player.pos)))
     return True
 
 def new_round():
-    global path_timer, pickups, reload_t
+    global path_timer, pickups, reload_t, bot_ammo, bot_reload_t
     player.respawn(); bot.respawn(); bullets.clear()
+    path_timer = 0.0
     reload_t = 0.0
     for n, w in WEAPONS.items():
         ammo[n] = w["mag"]
-    path_timer = 0.0
+    bot_ammo, bot_reload_t = bp["mag"], 0.0
     pickups = [pygame.Vector2(p) for p in MEDKIT_SPOTS]
 
 def restart():
-    global winner, round_msg, round_timer, medkits, bot_medkits
+    global winner, round_msg, round_timer, medkits, bot_medkits, kills_to_win, bp
+    global boss_hit, survive_t, wave_t, minion_kills
+    bp = MODES[mode]
+    kills_to_win = bp["kills"]
+    if bp["open"] != map_open:
+        build_map(bp["open"])
+    player.spawn, bot.spawn = SPAWN_P, SPAWN_B
     player.kills = bot.kills = 0
     medkits = bot_medkits = 1
+    boss_hit = False
+    survive_t, wave_t, minion_kills = SURVIVE_TIME, 8.0, 0
+    minions.clear()
     winner = None
     round_msg = None; round_timer = 0.0
     new_round()
@@ -513,6 +765,8 @@ def draw_world(cam):
         if r.colliderect(view):
             pygame.draw.rect(screen, (92, 102, 132), r)
             pygame.draw.rect(screen, (150, 162, 195), r, 2)
+    if not walls:                               # відкрита карта: показуємо її межу
+        pygame.draw.rect(screen, (255, 70, 70), (-int(cam.x), -int(cam.y), WW, WH), 4)
 
 CENTER = pygame.Vector2(W / 2, H / 2)
 
@@ -521,15 +775,11 @@ while True:
     for e in pygame.event.get():
         if e.type == pygame.QUIT:
             pygame.quit(); sys.exit()
-        if confirm_exit:
-            if e.type == pygame.KEYDOWN:
-                if e.key == pygame.K_ESCAPE:
-                    pygame.quit(); sys.exit()
-                elif e.key == pygame.K_q:
-                    confirm_exit = False
+        if paused:
+            handle_pause_event(e)
             continue
         if e.type == pygame.KEYDOWN and e.key == pygame.K_ESCAPE:
-            confirm_exit = True
+            paused = True
             continue
         if state == "menu" and e.type in (pygame.KEYDOWN, pygame.MOUSEBUTTONDOWN):
             state = "play"; restart()
@@ -560,7 +810,7 @@ while True:
         elif state == "play" and e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and REC_RECT.collidepoint(e.pos):
             toggle_recording()
 
-    if confirm_exit:
+    if paused:
         dt = 0.0
 
     # ---------- Екран магазину ----------
@@ -588,7 +838,7 @@ while True:
             screen.blit(label, (row.x + 18, row.centery - label.get_height() / 2))
             right = font.render(status, True, edge)
             screen.blit(right, (row.right - right.get_width() - 18, row.centery - right.get_height() / 2))
-        draw_confirm()
+        draw_pause()
         pygame.display.flip()
         continue
 
@@ -601,7 +851,9 @@ while True:
         screen.blit(logo, (W / 2 - logo.get_width() / 2, 245))
         hint = font.render("Натисни будь-яку клавішу, щоб почати", True, (200, 200, 200))
         screen.blit(hint, (W / 2 - hint.get_width() / 2, 430))
-        draw_confirm()
+        h2 = small.render("Esc — пауза: гучність, режими гри, вихід", True, (150, 155, 170))
+        screen.blit(h2, (W / 2 - h2.get_width() / 2, 470))
+        draw_pause()
         pygame.display.flip()
         continue
 
@@ -634,6 +886,7 @@ while True:
             if reload_t <= 0:
                 reload_t = 0.0
                 ammo[gname] = gun["mag"]
+                play_sfx("reload_done")
         elif ammo[gname] <= 0:
             start_reload()                   # патрони закінчились — перезарядка автоматично
         elif pygame.mouse.get_pressed()[0] and not REC_RECT.collidepoint(pygame.mouse.get_pos()):
@@ -642,40 +895,86 @@ while True:
                      PLAYER_SLOWDOWN * (0.6 if "rate" in owned else 1.0)):
                 ammo[gname] -= 1
 
-        # ----- Бот: ходить по карті за гравцем, бачить його тільки без стін між ними -----
+        # ----- Бот (у режимах «Навчання» та «Тяжкий» він стоїть на місці й не стріляє) -----
         los = has_los(bot.pos, player.pos)
         dist = bot.pos.distance_to(player.pos)
         bot_timer -= dt
         path_timer -= dt
-        if dist_field is None or path_timer <= 0:
-            dist_field = build_dist(player.pos)
-            path_timer = 0.35
-        if los and dist < BOT_FIGHT_DIST:
-            if bot_timer <= 0:
-                strafe = random.choice((-1, 1))
-                bot_timer = random.uniform(0.5, 1.2)
-            push = 1 if dist > 400 else (-1 if dist < 250 else 0)
-            direction = pygame.Vector2(-b_aim.y, b_aim.x) * strafe + b_aim * push
-        else:
-            target = path_target(bot.pos, dist_field)
-            direction = (target - bot.pos) if target else (player.pos - bot.pos)
-        if direction.length() > 0:
-            move(bot, direction.normalize() * BOT_SPEED * dt)
-        if los and dist < BOT_FIGHT_DIST:
-            shoot(bot, b_aim.rotate(random.uniform(-BOT_AIM_ERROR, BOT_AIM_ERROR)),
-                  WEAPONS["Assault Rifle"], 1.0, PLAYER_SLOWDOWN)
+        hurt_t -= dt
+        if bp["ai"]:
+            if not bp["open"] and (dist_field is None or path_timer <= 0):
+                dist_field = build_dist(player.pos)
+                path_timer = 0.35
+            fighting = los and dist < bp["fight"]
+            if fighting:
+                if bot_timer <= 0:
+                    strafe = random.choice((-1, 1))
+                    bot_timer = random.uniform(0.5, 1.2)
+                push = 1 if dist > 400 else (-1 if dist < 250 else 0)
+                if bot_reload_t > 0:
+                    push = -1                        # під час перезарядки відступає
+                direction = pygame.Vector2(-b_aim.y, b_aim.x) * strafe + b_aim * push
+            else:
+                target = path_target(bot.pos, dist_field) if dist_field else None
+                direction = (target - bot.pos) if target else (player.pos - bot.pos)
+            if direction.length() > 0:
+                move(bot, direction.normalize() * bp["speed"] * dt)
+            if bot_reload_t > 0:                     # бот теж перезаряджається
+                bot_reload_t -= dt
+                if bot_reload_t <= 0:
+                    bot_reload_t = 0.0
+                    bot_ammo = bp["mag"]
+                    play_sfx("reload_done", dist_vol(dist))
+            elif bot_ammo <= 0:
+                bot_reload_t = bp["reload"]
+                play_sfx("reload", dist_vol(dist))
+            elif fighting:
+                if shoot(bot, b_aim.rotate(random.uniform(-bp["aim_err"], bp["aim_err"])),
+                         WEAPONS["Assault Rifle"], bp["bot_dmg"], bp["bot_cd"]):
+                    bot_ammo -= 1
 
         for f in (player, bot):
             f.cd -= dt
 
         for p in pickups[:]:
             if player.pos.distance_to(p) < 30 and medkits < MEDKIT_MAX:
-                medkits += 1; pickups.remove(p)
-            elif bot.pos.distance_to(p) < 30 and bot_medkits < 1:
+                medkits += 1; pickups.remove(p); play_sfx("pickup")
+            elif bp["ai"] and bot.pos.distance_to(p) < 30 and bot_medkits < 1:
                 bot_medkits += 1; pickups.remove(p)
         if bot.hp <= 40 and bot_medkits > 0:
             bot.hp = min(100, bot.hp + MEDKIT_HEAL)
             bot_medkits -= 1
+
+        # ----- Режим 6-7: після першого влучання з'являється орда, треба вижити -----
+        if bp["boss"] and boss_hit:
+            survive_t -= dt
+            wave_t -= dt
+            if wave_t <= 0 and len(minions) < 60:
+                spawn_minions(6)
+                wave_t = 8.0
+            touched = False
+            for m in minions:
+                to = player.pos - m.pos
+                v = to.normalize() * MINION_SPEED if to.length() > 0 else pygame.Vector2()
+                for o in minions:                    # щоб не злипались в одну купу
+                    if o is not m:
+                        off = m.pos - o.pos
+                        od = off.length()
+                        if 0 < od < 34:
+                            v += off.normalize() * (34 - od) * 6
+                move(m, v * dt)
+                m.cd -= dt
+                if to.length() < R * 2 + 2 and m.cd <= 0:
+                    player.hp -= MINION_DMG
+                    m.cd = 0.5
+                    touched = True
+            if touched and hurt_t <= 0:
+                play_sfx("hurt"); hurt_t = 0.25
+            if player.hp <= 0:
+                end_match(False)
+            elif survive_t <= 0:
+                coins += 60
+                end_match(True)
 
         for b in bullets[:]:
             old = b.pos.copy()
@@ -685,22 +984,42 @@ while True:
             if (b.left <= 0 or not (0 <= b.pos.x <= WW and 0 <= b.pos.y <= WH)
                     or segment_hits_wall(old, b.pos)):
                 bullets.remove(b); continue
+            if b.owner is player and minions:
+                hm = next((m for m in minions if b.pos.distance_to(m.pos) < R), None)
+                if hm is not None:
+                    hm.hp -= b.dmg
+                    bullets.remove(b)
+                    play_sfx("hit")
+                    if hm.hp <= 0:
+                        minions.remove(hm); minion_kills += 1; coins += 1
+                    continue
             target_f = bot if b.owner is player else player
             if b.pos.distance_to(target_f.pos) < R:
-                target_f.hp -= b.dmg
                 bullets.remove(b)
+                if bp["boss"] and target_f is bot:   # 6-7 невразливий, але перше влучання кличе орду
+                    play_sfx("hit")
+                    if not boss_hit:
+                        boss_hit = True
+                        wave_t = 8.0
+                        spawn_minions(15)
+                        play_sfx("horde")
+                    continue
+                target_f.hp -= b.dmg
+                play_sfx("hit" if target_f is bot else "hurt")
                 if target_f.hp <= 0:
-                    b.owner.kills += 1
-                    if b.owner is player:
-                        coins += 50 if b.owner.kills >= KILLS_TO_WIN else 10
-                    if b.owner.kills >= KILLS_TO_WIN:
-                        winner = "ТИ ПЕРЕМІГ!" if b.owner is player else "ТИ ПРОГРАВ!"
-                        win_timer = 2.5
-                        rec_save_pending = recording
+                    if bp["boss"]:
+                        end_match(False)
                     else:
-                        round_msg = "Раунд виграно!" if b.owner is player else "Раунд програно!"
-                        round_timer = 2.0
-                        bullets.clear()
+                        b.owner.kills += 1
+                        if b.owner is player:
+                            coins += 50 if b.owner.kills >= kills_to_win else 10
+                        if b.owner.kills >= kills_to_win:
+                            end_match(b.owner is player)
+                        else:
+                            round_msg = "Раунд виграно!" if b.owner is player else "Раунд програно!"
+                            round_timer = 2.0
+                            bullets.clear()
+                            play_sfx("round_win" if b.owner is player else "round_lose")
                     break
 
     # ---------- Малювання ----------
@@ -711,16 +1030,34 @@ while True:
         draw_medkit_icon(int(q.x), int(q.y), 28)
     for b in bullets:
         pygame.draw.circle(screen, (255, 230, 90), b.pos - cam, 4 if b.dmg > 20 else 3)
-    bot.draw(b_aim, cam)
+    for m in minions:
+        q = m.pos - cam
+        if -40 < q.x < W + 40 and -40 < q.y < H + 40:
+            pygame.draw.circle(screen, m.color, q, R)
+            pygame.draw.circle(screen, (255, 255, 255), q, R, 2)
+            mt = tag_font.render("6-7", True, (255, 255, 255))
+            screen.blit(mt, mt.get_rect(center=(q.x, q.y)))
+            pygame.draw.rect(screen, (60, 60, 60), (q.x - 14, q.y - 28, 28, 4))
+            pygame.draw.rect(screen, (170, 90, 240), (q.x - 14, q.y - 28, 28 * max(0, m.hp) / MINION_HP, 4))
+    bot.draw(b_aim, cam, "6-7" if bp["boss"] else None)
     player.draw(p_aim, cam)
-    draw_fog(cam)                               # усе, чого не видно за стінами, закрито темрявою
+    if walls:
+        draw_fog(cam)                           # усе, чого не видно за стінами, закрито темрявою (на відкритій карті туману немає)
 
-    screen.blit(font.render(f"Ти {player.kills} : {bot.kills} Бот  (до {KILLS_TO_WIN})", True, (230, 230, 230)), (W / 2 - 120, 10))
+    if bp["boss"]:
+        hud = "Влуч у 6-7 один раз!" if not boss_hit else f"Вижити: {math.ceil(max(0, survive_t))} с   |   6-7: {len(minions)}"
+    elif mode == "tutorial":
+        hud = f"Навчання: {player.kills} / {kills_to_win}"
+    else:
+        hud = f"Ти {player.kills} : {bot.kills} Бот  (до {kills_to_win})"
+    ht = font.render(hud, True, (255, 220, 120) if bp["boss"] else (230, 230, 230))
+    screen.blit(ht, ht.get_rect(midtop=(W / 2, 10)))
     screen.blit(font.render(f"Монети: {coins}", True, (255, 220, 90)), (15, 10))
     # здоров'я
     pygame.draw.rect(screen, (60, 60, 60), (15, 48, 200, 16), border_radius=6)
     pygame.draw.rect(screen, (60, 220, 90), (15, 48, 200 * max(0, player.hp) / 100, 16), border_radius=6)
     screen.blit(small.render(f"HP {max(0, round(player.hp))}", True, (255, 255, 255)), (224, 45))
+    screen.blit(small.render("Режим: " + MODES[mode]["name"], True, (170, 175, 190)), (15, 72))
     # зброя: малюнок над назвою
     wp = pygame.Rect(15, H - 135, 180, 90)
     pygame.draw.rect(screen, (14, 16, 24), wp, border_radius=12)
@@ -753,6 +1090,13 @@ while True:
         screen.blit(small.render(f"/ {WEAPONS[gname]['mag']}", True, (180, 180, 190)), (ap.x + 14 + t.get_width() + 6, ap.y + 24))
         screen.blit(small.render("R — перезарядка", True, (150, 150, 160)), (ap.x + 14, ap.bottom - 30))
 
+    if mode == "tutorial":
+        ht = small.render("WASD — рух  |  ЛКМ — стрільба  |  R — перезарядка  |  F — аптечка  |  Q/E — зброя", True, (255, 255, 255))
+        hb = ht.get_rect(midbottom=(W / 2 + 230, H - 14)).inflate(30, 16)
+        pygame.draw.rect(screen, (14, 16, 24), hb, border_radius=10)
+        pygame.draw.rect(screen, (90, 200, 110), hb, 2, border_radius=10)
+        screen.blit(ht, ht.get_rect(center=hb.center))
+
     if round_msg:
         t = banner_font.render(round_msg, True, (255, 255, 255))
         box = pygame.Rect(0, 0, t.get_width() + 60, t.get_height() + 20)
@@ -767,7 +1111,7 @@ while True:
         pygame.draw.rect(screen, (255, 70, 70), panel, 4, border_radius=18)
         t = big.render(winner, True, (255, 255, 255))
         screen.blit(t, t.get_rect(center=(panel.centerx, panel.y + 70)))
-        sc = banner_font.render(f"{player.kills} : {bot.kills}", True, (255, 220, 90))
+        sc = banner_font.render(f"Знищено 6-7: {minion_kills}" if bp["boss"] else f"{player.kills} : {bot.kills}", True, (255, 220, 90))
         screen.blit(sc, sc.get_rect(center=(panel.centerx, panel.y + 150)))
         r = font.render("Зараз відкриється магазин..." if winner == "ТИ ПЕРЕМІГ!" else "Натисни R, щоб зіграти ще", True, (200, 200, 200))
         screen.blit(r, r.get_rect(center=(panel.centerx, panel.y + 225)))
@@ -776,7 +1120,7 @@ while True:
     if recording:
         capture_frame()                         # у відео потрапляє гра без кнопки та вікна виходу
     draw_rec_button()
-    draw_confirm()
+    draw_pause()
     pygame.display.flip()
     if rec_save_pending:                        # хтось набрав 5 очок — зупиняємо запис і питаємо, куди зберегти
         rec_save_pending = False
