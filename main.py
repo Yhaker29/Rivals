@@ -1,11 +1,11 @@
 # Rivals Duel — 2D дуель проти бота на великій карті зі стінами та «туманом війни».
-# Запуск: pip install pygame opencv-python numpy ; python rivals_game.py
-#         (opencv-python і numpy потрібні лише для кнопки «Запис»)
+# Запуск: pip install pygame opencv-python numpy imageio-ffmpeg ; python rivals_game.py
+#         (opencv-python, numpy і imageio-ffmpeg потрібні лише для кнопки «Запис»; ffmpeg додає звук у відео)
 # Керування: WASD — рух, миша — приціл, ЛКМ — стріляти, Q/E — змінити зброю,
 #            R — перезарядити (після програшу — зіграти ще), T — рестарт матчу, F — аптечка,
 #            кнопка «Запис» угорі справа — запис сутички,
 #            Esc — пауза (гучність звуків, режими гри, вихід з гри)
-import math, random, sys, os, time, shutil, tempfile, array
+import math, random, sys, os, time, shutil, tempfile, array, subprocess
 from collections import deque
 import pygame
 
@@ -100,6 +100,8 @@ def play_sfx(name, vol=1.0):
     ch = snds[name].play()
     if ch:
         ch.set_volume(min(1.0, vol * volume))
+        if recording:                            # запам'ятовуємо звук, щоб потім додати його у відео
+            rec_events.append((time.time() - rec_start, name, min(1.0, vol * volume)))
 
 def dist_vol(d):
     """Чим далі джерело звуку від гравця, тим тихіше."""
@@ -492,6 +494,7 @@ rec_save_pending = False                            # запис треба зу
 rec_msg = ""
 rec_msg_t = 0.0
 _cv2 = _np = None
+rec_events = []                                     # (час від початку запису, звук, гучність)
 
 def start_reload():
     global reload_t
@@ -520,6 +523,7 @@ def start_recording():
         return
     rec_writer, rec_path = writer, path
     rec_start, rec_written = time.time(), 0
+    rec_events.clear()
     recording = True
 
 def capture_frame():
@@ -561,6 +565,62 @@ def ask_save_path():
     pygame.event.clear()
     return dest
 
+def find_ffmpeg():
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+def add_audio(video_path):
+    """Зводить усі звуки запису в одну доріжку й додає її до відео. Повертає (шлях, примітка)."""
+    exe = find_ffmpeg()
+    if not exe:
+        return video_path, " (без звуку: pip install imageio-ffmpeg)"
+    wav_path = video_path + ".wav"
+    out_path = video_path + ".sound.mp4"
+    try:
+        import wave
+        total = max(1.0, rec_written / REC_FPS)
+        n = int((total + 1) * RATE)
+        mix = _np.zeros(n, dtype=_np.float32)
+        cache = {}
+        for t, name, vol in rec_events:
+            if name not in snds:
+                continue
+            if name not in cache:
+                a = _np.frombuffer(snds[name].get_raw(), dtype=_np.int16).astype(_np.float32)
+                cache[name] = a[::2] if CH == 2 else a
+            a = cache[name]
+            i = int(t * RATE)
+            if 0 <= i < n:
+                seg = a[: n - i] * vol
+                mix[i:i + len(seg)] += seg
+        mix = _np.clip(mix, -32767, 32767).astype(_np.int16)
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(RATE)
+            wf.writeframes(mix.tobytes())
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        r = subprocess.run([exe, "-y", "-i", video_path, "-i", wav_path, "-c:v", "copy", "-c:a", "aac",
+                            "-b:a", "128k", "-shortest", out_path],
+                           capture_output=True, timeout=180, creationflags=flags)
+        if r.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            os.remove(video_path)
+            return out_path, ""
+        if os.path.exists(out_path):
+            os.remove(out_path)
+        return video_path, " (без звуку: не вдалося змішати)"
+    except Exception:
+        return video_path, " (без звуку: помилка)"
+    finally:
+        try:
+            os.remove(wav_path)
+        except OSError:
+            pass
+
 def stop_recording_and_save():
     global recording, rec_writer, rec_path
     recording = False
@@ -570,11 +630,12 @@ def stop_recording_and_save():
     path, rec_path = rec_path, None
     if not path or not os.path.exists(path):
         return
+    path, audio_note = add_audio(path)           # додаємо звуки гри до відео
     dest = ask_save_path()
     if dest:
         try:
             shutil.move(path, dest)
-            show_rec_msg("Запис збережено: " + os.path.basename(dest))
+            show_rec_msg("Запис збережено: " + os.path.basename(dest) + audio_note)
             return
         except OSError:
             show_rec_msg("Не вдалося зберегти запис")
