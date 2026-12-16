@@ -3,7 +3,7 @@
 #         (opencv-python, numpy і imageio-ffmpeg потрібні лише для кнопки «Запис»; ffmpeg додає звук у відео)
 # Керування: WASD — рух, миша — приціл, ЛКМ — стріляти, Q/E — змінити зброю,
 #            R — перезарядити (після програшу — зіграти ще), T — рестарт матчу, F — аптечка,
-#            кнопка «Запис» угорі справа — запис сутички,
+#            кнопка «Запис» угорі справа — запис сутички (після матчу гра спитає, чи завершити запис),
 #            Esc — пауза (гучність звуків, режими гри, вихід з гри)
 import math, random, sys, os, time, shutil, tempfile, array, subprocess
 from collections import deque
@@ -135,22 +135,25 @@ for _n, _s in GUN_SND.items():
 PLAYER_SLOWDOWN = 1.8
 
 # ---------------- Режими гри (вибираються в меню паузи) ----------------
-# ai — бот ходить і стріляє; boss — режим «6-7»; open — карта без стін;
+# ai — бот ходить і стріляє; boss — режим «Six Seven»; open — карта без стін;
 # speed — швидкість бота; aim_err — похибка прицілу (градуси); fight — з якої відстані стріляє;
+# sense — з якої відстані бот знає, де гравець (далі — він не знає й блукає картою);
 # bot_cd — множник перерви між пострілами (більше = рідше); bot_dmg — множник шкоди;
 # mag / reload — магазин бота і час його перезарядки
 MODES = {
     "tutorial": dict(name="Навчання", desc="мішень не стріляє", kills=3, ai=False, boss=False, open=False,
-                     speed=0, aim_err=0, fight=0, bot_cd=1.8, bot_dmg=0.0, mag=30, reload=1.6),
+                     speed=0, aim_err=0, fight=0, sense=0, bot_cd=1.8, bot_dmg=0.0, mag=30, reload=1.6),
     "easy":     dict(name="Легкий", desc="повільний і неточний бот", kills=5, ai=True, boss=False, open=False,
-                     speed=140, aim_err=12, fight=450, bot_cd=2.6, bot_dmg=0.7, mag=15, reload=2.2),
+                     speed=140, aim_err=12, fight=450, sense=600, bot_cd=2.6, bot_dmg=0.7, mag=15, reload=2.2),
     "medium":   dict(name="Середній", desc="звичайний бот", kills=5, ai=True, boss=False, open=False,
-                     speed=190, aim_err=6, fight=550, bot_cd=1.8, bot_dmg=1.0, mag=30, reload=1.6),
-    "hard":     dict(name="Тяжкий (6-7)", desc="вижити проти орди 6-7, без стін", kills=0, ai=False, boss=True, open=True,
-                     speed=0, aim_err=0, fight=0, bot_cd=1.8, bot_dmg=0.0, mag=30, reload=1.6),
+                     speed=190, aim_err=6, fight=550, sense=800, bot_cd=1.8, bot_dmg=1.0, mag=30, reload=1.6),
+    "hard":     dict(name="Тяжкий", desc="швидкий, точний і уважний бот", kills=5, ai=True, boss=False, open=False,
+                     speed=235, aim_err=3, fight=650, sense=1000, bot_cd=1.4, bot_dmg=1.1, mag=30, reload=1.2),
+    "six7":     dict(name="Six Seven", desc="вижити проти орди 6-7, без стін", kills=0, ai=False, boss=True, open=True,
+                     speed=0, aim_err=0, fight=0, sense=0, bot_cd=1.8, bot_dmg=0.0, mag=30, reload=1.6),
 }
-MODE_ORDER = ["tutorial", "easy", "medium", "hard"]
-SURVIVE_TIME = 45         # скільки секунд треба вижити в режимі 6-7
+MODE_ORDER = ["tutorial", "easy", "medium", "hard", "six7"]
+SURVIVE_TIME = 45         # скільки секунд треба вижити в режимі Six Seven
 MINION_SPEED = 175        # швидкість маленьких 6-7
 MINION_HP = 20
 MINION_DMG = 6            # шкода за дотик (раз на 0.5 с від кожного)
@@ -409,6 +412,13 @@ wave_t = 8.0
 hurt_t = 0.0                    # щоб звук «болю» не лунав щокадру
 bot_ammo = 30
 bot_reload_t = 0.0
+bot_aware = False               # чи знає бот, де гравець
+alert_t = 0.0                   # скільки ще секунд бот насторожі після влучання в нього
+wander_goal = None              # куди бот іде, поки не знає, де гравець
+wander_field = None
+wander_wait = 0.0
+wander_t = 0.0
+bot_face = pygame.Vector2(-1, 0)   # куди дивиться бот, коли не знає, де гравець
 vol_drag = False                # повзунок гучності затиснуто мишею
 
 def set_volume(v):
@@ -416,7 +426,7 @@ def set_volume(v):
     volume = max(0.0, min(1.0, v))
 
 def pause_layout():
-    panel = pygame.Rect(0, 0, 720, 620)
+    panel = pygame.Rect(0, 0, 720, 640)
     panel.center = (W // 2, H // 2)
     return dict(
         panel=panel,
@@ -476,10 +486,10 @@ def spawn_minions(n):
         minions.append(m)
 
 def end_match(player_won):
-    global winner, win_timer, rec_save_pending
+    global winner, win_timer, rec_prompt
     winner = "ТИ ПЕРЕМІГ!" if player_won else "ТИ ПРОГРАВ!"
     win_timer = 2.5
-    rec_save_pending = recording
+    rec_prompt = recording                      # запис ще йде — спитаємо, чи завершити його
     play_sfx("win" if player_won else "lose")
 
 # ---- запис відео
@@ -490,7 +500,7 @@ rec_writer = None
 rec_path = None
 rec_start = 0.0
 rec_written = 0
-rec_save_pending = False                            # запис треба зупинити й зберегти (хтось набрав 5 очок)
+rec_prompt = False                                  # відкрите вікно «Завершити запис?»
 rec_msg = ""
 rec_msg_t = 0.0
 _cv2 = _np = None
@@ -671,6 +681,55 @@ def draw_rec_button():
         m = small.render(rec_msg, True, (255, 220, 120))
         screen.blit(m, (W - 10 - m.get_width(), REC_RECT.bottom + 8))
 
+def rec_prompt_layout():
+    panel = pygame.Rect(0, 0, 640, 290)
+    panel.center = (W // 2, H // 2)
+    yes = pygame.Rect(panel.x + 40, panel.bottom - 95, 270, 56)
+    no = pygame.Rect(panel.right - 40 - 270, panel.bottom - 95, 270, 56)
+    return panel, yes, no
+
+def answer_rec_prompt(stop):
+    """Так — зупинити запис і відкрити вікно збереження. Ні — запис іде далі."""
+    global rec_prompt
+    rec_prompt = False
+    if stop:
+        stop_recording_and_save()
+    else:
+        show_rec_msg("Запис триває далі")
+
+def draw_rec_prompt():
+    if not rec_prompt:
+        return
+    veil = pygame.Surface((W, H), pygame.SRCALPHA)
+    veil.fill((0, 0, 0, 170))
+    screen.blit(veil, (0, 0))
+    panel, yes, no = rec_prompt_layout()
+    pygame.draw.rect(screen, (10, 12, 20), panel, border_radius=18)
+    pygame.draw.rect(screen, (255, 60, 60), panel, 4, border_radius=18)
+    t = banner_font.render("Завершити запис?", True, (255, 255, 255))
+    screen.blit(t, t.get_rect(center=(panel.centerx, panel.y + 55)))
+    h = small.render("Якщо ні — запис триватиме далі, навіть у магазині", True, (170, 175, 190))
+    screen.blit(h, h.get_rect(center=(panel.centerx, panel.y + 105)))
+    mpos = pygame.mouse.get_pos()
+    for rect, text, col in ((yes, "Так — завершити (Enter)", (255, 110, 110)), (no, "Ні — продовжити (Пробіл)", (130, 220, 150))):
+        pygame.draw.rect(screen, (40, 46, 66) if rect.collidepoint(mpos) else (28, 32, 46), rect, border_radius=12)
+        pygame.draw.rect(screen, col, rect, 3, border_radius=12)
+        tt = small.render(text, True, col)
+        screen.blit(tt, tt.get_rect(center=rect.center))
+
+def pick_wander_goal():
+    """Випадкова точка карти, до якої бот реально може дійти. Повертає (точка, поле відстаней)."""
+    if not blocked:
+        return None, None
+    for _ in range(40):
+        g = pygame.Vector2(random.uniform(100, WW - 100), random.uniform(100, WH - 100))
+        if bot.pos.distance_to(g) < 600 or blocked[int(g.y // CELL)][int(g.x // CELL)]:
+            continue
+        field = build_dist(g)
+        if path_target(bot.pos, field) is not None:
+            return g, field
+    return None, None
+
 def has_los(a, b):
     return not segment_hits_wall(a, b)
 
@@ -768,7 +827,11 @@ def shoot(f, aim, gun, dmg_mult=1.0, cd_mult=1.0):
 
 def new_round():
     global path_timer, pickups, reload_t, bot_ammo, bot_reload_t
+    global bot_aware, alert_t, wander_goal, wander_wait, bot_face
     player.respawn(); bot.respawn(); bullets.clear()
+    bot_aware, alert_t, wander_goal = False, 0.0, None
+    wander_wait = random.uniform(0.0, 1.0)
+    bot_face = pygame.Vector2(-1, 0)
     path_timer = 0.0
     reload_t = 0.0
     for n, w in WEAPONS.items():
@@ -836,6 +899,19 @@ while True:
     for e in pygame.event.get():
         if e.type == pygame.QUIT:
             pygame.quit(); sys.exit()
+        if rec_prompt:
+            if e.type == pygame.KEYDOWN:
+                if e.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    answer_rec_prompt(True)
+                elif e.key == pygame.K_SPACE:
+                    answer_rec_prompt(False)
+            elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+                _, yes_r, no_r = rec_prompt_layout()
+                if yes_r.collidepoint(e.pos):
+                    answer_rec_prompt(True)
+                elif no_r.collidepoint(e.pos):
+                    answer_rec_prompt(False)
+            continue
         if paused:
             handle_pause_event(e)
             continue
@@ -851,6 +927,8 @@ while True:
                 elif e.key in (pygame.K_RETURN, pygame.K_r):
                     state = "play"; restart()
             elif e.type == pygame.MOUSEBUTTONDOWN:
+                if e.button == 1 and REC_RECT.collidepoint(e.pos):
+                    toggle_recording()
                 for i, rect in enumerate(shop_rects()):
                     if rect.collidepoint(e.pos):
                         buy(i)
@@ -871,7 +949,7 @@ while True:
         elif state == "play" and e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and REC_RECT.collidepoint(e.pos):
             toggle_recording()
 
-    if paused:
+    if paused or rec_prompt:
         dt = 0.0
 
     # ---------- Екран магазину ----------
@@ -899,6 +977,11 @@ while True:
             screen.blit(label, (row.x + 18, row.centery - label.get_height() / 2))
             right = font.render(status, True, edge)
             screen.blit(right, (row.right - right.get_width() - 18, row.centery - right.get_height() / 2))
+        if rec_msg_t > 0:
+            rec_msg_t -= dt
+        if recording:
+            capture_frame()                     # запис, що триває, захоплює й магазин
+        draw_rec_button()
         draw_pause()
         pygame.display.flip()
         continue
@@ -963,30 +1046,64 @@ while True:
         path_timer -= dt
         hurt_t -= dt
         if bp["ai"]:
-            if not bp["open"] and (dist_field is None or path_timer <= 0):
-                dist_field = build_dist(player.pos)
-                path_timer = 0.35
-            fighting = los and dist < bp["fight"]
-            if fighting:
-                if bot_timer <= 0:
-                    strafe = random.choice((-1, 1))
-                    bot_timer = random.uniform(0.5, 1.2)
-                push = 1 if dist > 400 else (-1 if dist < 250 else 0)
-                if bot_reload_t > 0:
-                    push = -1                        # під час перезарядки відступає
-                direction = pygame.Vector2(-b_aim.y, b_aim.x) * strafe + b_aim * push
+            alert_t -= dt
+            # бот знає, де гравець, лише коли той близько (або щойно влучив у нього)
+            if dist < bp["sense"] or alert_t > 0:
+                if not bot_aware:
+                    path_timer = 0.0
+                bot_aware = True
+            elif dist > bp["sense"] * 1.25:
+                if bot_aware:
+                    wander_goal = None
+                bot_aware = False
+            fighting = bot_aware and los and dist < bp["fight"]
+            speed = bp["speed"]
+            if bot_aware:
+                if not bp["open"] and (dist_field is None or path_timer <= 0):
+                    dist_field = build_dist(player.pos)
+                    path_timer = 0.35
+                if fighting:
+                    if bot_timer <= 0:
+                        strafe = random.choice((-1, 1))
+                        bot_timer = random.uniform(0.5, 1.2)
+                    push = 1 if dist > 400 else (-1 if dist < 250 else 0)
+                    if bot_reload_t > 0:
+                        push = -1                    # під час перезарядки відступає
+                    direction = pygame.Vector2(-b_aim.y, b_aim.x) * strafe + b_aim * push
+                else:
+                    target = path_target(bot.pos, dist_field) if dist_field else None
+                    direction = (target - bot.pos) if target else (player.pos - bot.pos)
             else:
-                target = path_target(bot.pos, dist_field) if dist_field else None
-                direction = (target - bot.pos) if target else (player.pos - bot.pos)
+                # гравець далеко: бот не знає, де він, і ходить по карті туди-сюди
+                direction = pygame.Vector2()
+                speed = bp["speed"] * 0.7
+                wander_wait -= dt
+                wander_t += dt
+                if wander_goal is not None and (bot.pos.distance_to(wander_goal) < 70 or wander_t > 25):
+                    wander_goal = None
+                    wander_wait = random.uniform(0.6, 1.6)      # дійшов — трохи постоїть
+                if wander_goal is None and wander_wait <= 0:
+                    wander_goal, wander_field = pick_wander_goal()
+                    wander_t = 0.0
+                    if wander_goal is None:
+                        wander_wait = 0.5
+                if wander_goal is not None:
+                    tgt = path_target(bot.pos, wander_field)
+                    if tgt is None:
+                        wander_goal = None
+                    else:
+                        direction = tgt - bot.pos
+                if direction.length() > 0:
+                    bot_face = direction.normalize()
             if direction.length() > 0:
-                move(bot, direction.normalize() * bp["speed"] * dt)
+                move(bot, direction.normalize() * speed * dt)
             if bot_reload_t > 0:                     # бот теж перезаряджається
                 bot_reload_t -= dt
                 if bot_reload_t <= 0:
                     bot_reload_t = 0.0
                     bot_ammo = bp["mag"]
                     play_sfx("reload_done", dist_vol(dist))
-            elif bot_ammo <= 0:
+            elif bot_ammo <= 0 or (not fighting and bot_ammo < bp["mag"] * 0.6):   # порожній магазин, або тихо дозаряджається
                 bot_reload_t = bp["reload"]
                 play_sfx("reload", dist_vol(dist))
             elif fighting:
@@ -1067,6 +1184,8 @@ while True:
                     continue
                 target_f.hp -= b.dmg
                 play_sfx("hit" if target_f is bot else "hurt")
+                if target_f is bot:
+                    alert_t = 4.0                    # після влучання бот знає, де гравець
                 if target_f.hp <= 0:
                     if bp["boss"]:
                         end_match(False)
@@ -1100,7 +1219,7 @@ while True:
             screen.blit(mt, mt.get_rect(center=(q.x, q.y)))
             pygame.draw.rect(screen, (60, 60, 60), (q.x - 14, q.y - 28, 28, 4))
             pygame.draw.rect(screen, (170, 90, 240), (q.x - 14, q.y - 28, 28 * max(0, m.hp) / MINION_HP, 4))
-    bot.draw(b_aim, cam, "6-7" if bp["boss"] else None)
+    bot.draw(bot_face if (bp["ai"] and not bot_aware) else b_aim, cam, "6-7" if bp["boss"] else None)
     player.draw(p_aim, cam)
     if walls:
         draw_fog(cam)                           # усе, чого не видно за стінами, закрито темрявою (на відкритій карті туману немає)
@@ -1182,7 +1301,5 @@ while True:
         capture_frame()                         # у відео потрапляє гра без кнопки та вікна виходу
     draw_rec_button()
     draw_pause()
+    draw_rec_prompt()
     pygame.display.flip()
-    if rec_save_pending:                        # хтось набрав 5 очок — зупиняємо запис і питаємо, куди зберегти
-        rec_save_pending = False
-        stop_recording_and_save()
