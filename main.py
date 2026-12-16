@@ -1,10 +1,3 @@
-# Rivals Duel — 2D дуель проти бота на великій карті зі стінами та «туманом війни».
-# Запуск: pip install pygame opencv-python numpy imageio-ffmpeg ; python rivals_game.py
-#         (opencv-python, numpy і imageio-ffmpeg потрібні лише для кнопки «Запис»; ffmpeg додає звук у відео)
-# Керування: WASD — рух, миша — приціл, ЛКМ — стріляти, Q/E — змінити зброю,
-#            R — перезарядити (після програшу — зіграти ще), T — рестарт матчу, F — аптечка,
-#            кнопка «Запис» угорі справа — запис сутички (після матчу гра спитає, чи завершити запис),
-#            Esc — пауза (гучність звуків, режими гри, вихід з гри)
 import math, random, sys, os, time, shutil, tempfile, array, subprocess
 from collections import deque
 import pygame
@@ -89,6 +82,10 @@ try:
             "lose":          _snd(_mix(_tone(.16, 392, 392, vol=.3, decay=3), _tone(.16, 330, 330, vol=.3, decay=3, delay=.16),
                                        _tone(.4, 262, 262, vol=.3, decay=3, delay=.32))),
             "horde":         _snd(_mix(_tone(.8, 90, 35, vol=.8, decay=2.5), _tone(.8, 300, 60, noise=.5, vol=.5, decay=3))),
+            "rocket":        _snd(_mix(_tone(.7, 200, 520, noise=.6, vol=.5, decay=1.6), _tone(.6, 90, 160, vol=.3, decay=2))),
+            "boom":          _snd(_mix(_tone(.6, 160, 30, noise=.85, vol=.9, decay=3.5), _tone(.5, 70, 25, vol=.7, decay=4))),
+            "parry":         _snd(_mix(_tone(.25, 1300, 2300, vol=.4, decay=4), _tone(.12, 900, 900, wave="square", vol=.15, decay=8))),
+            "boss_hit":      _snd(_mix(_tone(.5, 120, 40, noise=.5, vol=.9, decay=3), _tone(.3, 700, 300, vol=.3, decay=5))),
         }
         SOUND_OK = True
 except Exception:
@@ -149,11 +146,10 @@ MODES = {
                      speed=190, aim_err=6, fight=550, sense=800, bot_cd=1.8, bot_dmg=1.0, mag=30, reload=1.6),
     "hard":     dict(name="Тяжкий", desc="швидкий, точний і уважний бот", kills=5, ai=True, boss=False, open=False,
                      speed=235, aim_err=3, fight=650, sense=1000, bot_cd=1.4, bot_dmg=1.1, mag=30, reload=1.2),
-    "six7":     dict(name="Six Seven", desc="вижити проти орди 6-7, без стін", kills=0, ai=False, boss=True, open=True,
+    "six7":     dict(name="Six Seven", desc="орда 6-7, потім мегабос; без стін", kills=0, ai=False, boss=True, open=True,
                      speed=0, aim_err=0, fight=0, sense=0, bot_cd=1.8, bot_dmg=0.0, mag=30, reload=1.6),
 }
 MODE_ORDER = ["tutorial", "easy", "medium", "hard", "six7"]
-SURVIVE_TIME = 45         # скільки секунд треба вижити в режимі Six Seven
 MINION_SPEED = 175        # швидкість маленьких 6-7
 MINION_HP = 20
 MINION_DMG = 6            # шкода за дотик (раз на 0.5 с від кожного)
@@ -371,7 +367,8 @@ class Fighter:
         pygame.draw.rect(screen, (60, 220, 90), (p.x - 25, p.y - 32, 50 * max(0, self.hp) / 100, 6))
 
 class Bullet:
-    def __init__(self, pos, direction, owner, dmg, speed, rng):
+    def __init__(self, pos, direction, owner, dmg, speed, rng, rad=0):
+        self.rad = rad        # додатковий радіус (величезні кулі мегабоса)
         self.pos = pygame.Vector2(pos)
         self.vel = direction * speed
         self.owner = owner
@@ -407,7 +404,6 @@ bp = MODES[mode]
 boss_hit = False                # у режимі 6-7: чи вже влучили в бота
 minions = []                    # маленькі 6-7
 minion_kills = 0
-survive_t = SURVIVE_TIME
 wave_t = 8.0
 hurt_t = 0.0                    # щоб звук «болю» не лунав щокадру
 bot_ammo = 30
@@ -487,10 +483,195 @@ def spawn_minions(n):
 
 def end_match(player_won):
     global winner, win_timer, rec_prompt
+    if winner:
+        return
     winner = "ТИ ПЕРЕМІГ!" if player_won else "ТИ ПРОГРАВ!"
     win_timer = 2.5
     rec_prompt = recording                      # запис ще йде — спитаємо, чи завершити його
     play_sfx("win" if player_won else "lose")
+
+# ---------------- Мегабос Six Seven ----------------
+HORDE_FIRST = 12          # скільки маленьких 6-7 з'являється після першого влучання
+HORDE_WAVE = 6            # розмір наступних хвиль
+HORDE_EXTRA_WAVES = 2     # скільки ще хвиль приходить (наступна — через 8 с або одразу, коли всіх знищено)
+BOSS_R = 90               # радіус мегабоса (звичайний боєць має 18)
+BOSS_HEARTS = 3           # скільки сердець у мегабоса
+BOSS_SPEED = 55           # він повільний
+BOSS_SHOT_CD = 1.8        # перерва між його пострілами, с (з кожним втраченим серцем стає коротшою)
+BOSS_BULLET_DMG = 9999     # одне влучання кулі мегабоса вбиває миттєво — її треба оминати
+BOSS_BULLET_SPEED = 300   # куля величезна й трохи швидша, ніж раніше (було 240)
+BOSS_BULLET_RAD = 28
+ROCKET_CD = 5.0           # скільки секунд після зникнення ракети він пускає наступну
+ROCKET_SPEED = 300
+ROCKET_TURN = 1.7         # наскільки різко ракета повертає за гравцем (радіан/с)
+ROCKET_DMG = 40           # шкода, якщо ракета влучила в гравця
+ROCKET_LIFE = 8.0         # скільки секунд ракета літає, перш ніж вибухнути сама
+PARRY_RANGE = 190         # з якої відстані F відбиває ракету (видно по кільцю навколо гравця)
+PARRY_BACK_SPEED = 750    # швидкість відбитої ракети
+BOSS_REWARD = 150         # монети за перемогу над мегабосом
+
+boss_font = pygame.font.SysFont("arial", 72, bold=True)
+boss_phase = 0            # 0 — чекає першого влучання, 1 — орда, 2 — мегабос
+boss_r = R                # поточний радіус «6-7» (стає великим у фазі 2)
+boss_hearts = BOSS_HEARTS
+waves_left = HORDE_EXTRA_WAVES
+boss_shot_t = 0.0
+rocket_t = 0.0
+boss_stun_t = 0.0         # після влучання ракети бос приголомшений і не стріляє
+boss_strafe, boss_strafe_t = 1, 0.0
+banner_t = 0.0
+parry_lock_t = 0.0        # після невдалого (зарано) F кнопка заблокована на мить
+parry_flash_t = 0.0
+rockets = []
+
+class Rocket:
+    def __init__(self, pos, direction):
+        self.pos = pygame.Vector2(pos)
+        self.dir = pygame.Vector2(direction).normalize()
+        self.life = ROCKET_LIFE
+        self.reflected = False       # відбита ракета летить назад у боса
+
+def start_megaboss():
+    global boss_phase, boss_r, boss_hearts, boss_shot_t, rocket_t, boss_stun_t, banner_t, round_msg, pickups
+    boss_phase, boss_r, boss_hearts = 2, BOSS_R, BOSS_HEARTS
+    off = bot.pos - player.pos                                  # мегабос з'являється неподалік від гравця
+    off = off.normalize() if off.length() > 0 else pygame.Vector2(1, 0)
+    bot.pos = player.pos + off * 480
+    bot.pos.x = max(BOSS_R, min(WW - BOSS_R, bot.pos.x))
+    bot.pos.y = max(BOSS_R, min(WH - BOSS_R, bot.pos.y))
+    boss_shot_t, rocket_t, boss_stun_t = 2.5, 4.0, 0.0
+    bullets.clear(); rockets.clear()
+    round_msg, banner_t = "МЕГАБОС Six Seven!", 3.0
+    pickups = [pygame.Vector2(p) for p in MEDKIT_SPOTS]        # знову лежать аптечки
+    play_sfx("horde")
+
+def boss_take_rocket():
+    """Відбита ракета влучила в мегабоса: він втрачає серце."""
+    global boss_hearts, boss_stun_t, coins
+    boss_hearts -= 1
+    boss_stun_t = 1.5
+    play_sfx("boss_hit")
+    if boss_hearts <= 0:
+        coins += BOSS_REWARD
+        rockets.clear(); bullets.clear()
+        end_match(True)
+
+def try_parry():
+    """F, коли поруч ракета: відбиває її, якщо вона вже в кільці; якщо зарано — схибив.
+    Повертає True, якщо F «використано» на ракету (тоді аптечка не спрацьовує)."""
+    global parry_lock_t, parry_flash_t
+    near = [rk for rk in rockets if not rk.reflected and rk.pos.distance_to(player.pos) < 420]
+    if not near:
+        return False
+    if parry_lock_t > 0:
+        return True
+    inside = [rk for rk in near if rk.pos.distance_to(player.pos) <= PARRY_RANGE]
+    if inside:
+        for rk in inside:
+            rk.reflected = True
+        parry_flash_t = 0.35
+        play_sfx("parry")
+    else:
+        parry_lock_t = 0.6
+        play_sfx("click")
+    return True
+
+def update_megaboss(dt):
+    global boss_shot_t, rocket_t, boss_stun_t, boss_strafe, boss_strafe_t
+    lost = BOSS_HEARTS - boss_hearts
+    boss_shot_t -= dt
+    boss_stun_t -= dt
+    rocket_t -= dt
+    to = player.pos - bot.pos
+    d = to.length()
+    aim = to.normalize() if d > 0 else pygame.Vector2(-1, 0)
+    if d < boss_r + R:                           # тіло боса не пускає гравця всередину
+        player.pos = bot.pos + aim * (boss_r + R)
+    if rockets:
+        rocket_t = ROCKET_CD * (1 - 0.12 * lost)
+    if boss_stun_t > 0:
+        return
+    boss_strafe_t -= dt
+    if boss_strafe_t <= 0:
+        boss_strafe = random.choice((-1, 1))
+        boss_strafe_t = random.uniform(2.0, 4.0)
+    push = 1 if d > 520 else (-1 if d < 360 else 0)       # тримається так, щоб його було видно на екрані
+    v = aim * push + pygame.Vector2(-aim.y, aim.x) * boss_strafe * 0.6
+    if v.length() > 0:
+        move(bot, v.normalize() * BOSS_SPEED * dt)
+    if boss_shot_t <= 0:                         # величезна повільна куля
+        bullets.append(Bullet(bot.pos + aim * (boss_r + 10), aim, bot, BOSS_BULLET_DMG,
+                              BOSS_BULLET_SPEED, 3000, rad=BOSS_BULLET_RAD))
+        boss_shot_t = BOSS_SHOT_CD * (1 - 0.15 * lost)
+        play_sfx("shoot_heavy", dist_vol(d))
+    if rocket_t <= 0 and not rockets:            # самонавідна ракета
+        rockets.append(Rocket(bot.pos + aim * (boss_r + 12), aim))
+        play_sfx("rocket", dist_vol(d))
+
+def update_rockets(dt):
+    for rk in rockets[:]:
+        rk.life -= dt
+        if rk.reflected:
+            to = bot.pos - rk.pos
+            if to.length() <= boss_r:
+                rockets.remove(rk)
+                boss_take_rocket()
+                continue
+            rk.pos += to.normalize() * PARRY_BACK_SPEED * dt
+            continue
+        to = player.pos - rk.pos
+        desired = to.normalize() if to.length() > 0 else rk.dir
+        ang = (rk.dir.angle_to(desired) + 180) % 360 - 180
+        lim = math.degrees(ROCKET_TURN * dt)
+        rk.dir = rk.dir.rotate(max(-lim, min(lim, ang)))
+        rk.pos += rk.dir * ROCKET_SPEED * dt
+        if rk.pos.distance_to(player.pos) < R + 12:
+            rockets.remove(rk)
+            player.hp -= ROCKET_DMG
+            play_sfx("boom")
+            if player.hp <= 0:
+                end_match(False)
+        elif rk.life <= 0:
+            rockets.remove(rk)
+            play_sfx("boom", 0.4)
+
+def draw_heart(cx, cy, size, full=True):
+    col = (255, 70, 90) if full else (75, 65, 78)
+    pygame.draw.circle(screen, col, (int(cx - size * 0.25), int(cy - size * 0.1)), int(size * 0.28))
+    pygame.draw.circle(screen, col, (int(cx + size * 0.25), int(cy - size * 0.1)), int(size * 0.28))
+    pygame.draw.polygon(screen, col, [(cx - size * 0.51, cy - size * 0.02), (cx + size * 0.51, cy - size * 0.02), (cx, cy + size * 0.5)])
+
+def draw_megaboss(cam, aim):
+    p = bot.pos - cam
+    blink = boss_stun_t > 0 and int(time.time() * 10) % 2 == 0
+    pygame.draw.line(screen, (50, 52, 64), p, p + aim * (boss_r + 60), 26)            # пістолет
+    pygame.draw.line(screen, (225, 228, 235), p, p + aim * (boss_r + 60), 10)
+    pygame.draw.circle(screen, (255, 160, 170) if blink else (190, 35, 60), p, boss_r)
+    pygame.draw.circle(screen, (255, 255, 255), p, boss_r, 5)
+    lt = boss_font.render("6-7", True, (255, 255, 255))
+    screen.blit(lt, lt.get_rect(center=(p.x, p.y)))
+    for i in range(BOSS_HEARTS):
+        draw_heart(p.x + (i - 1) * 46, p.y - boss_r - 34, 38, i < boss_hearts)
+
+def draw_rockets(cam):
+    near = [rk for rk in rockets if not rk.reflected and rk.pos.distance_to(player.pos) < 420]
+    if near:                                                       # кільце, в якому F відбиває ракету
+        inside = any(rk.pos.distance_to(player.pos) <= PARRY_RANGE for rk in near)
+        col = (90, 255, 130) if inside and parry_lock_t <= 0 else (255, 200, 80)
+        pygame.draw.circle(screen, col, CENTER, PARRY_RANGE, 3)
+        if inside and parry_lock_t <= 0:
+            ft = boss_font.render("F!", True, (90, 255, 130))
+            screen.blit(ft, ft.get_rect(center=(CENTER.x, CENTER.y - 70)))
+    if parry_flash_t > 0:
+        r = int(PARRY_RANGE * (1 - parry_flash_t / 0.35)) + 20
+        pygame.draw.circle(screen, (90, 240, 230), CENTER, r, 6)
+    for rk in rockets:
+        q = rk.pos - cam
+        d = (bot.pos - rk.pos) if rk.reflected else rk.dir
+        d = d.normalize() if d.length() > 0 else pygame.Vector2(1, 0)
+        pygame.draw.line(screen, (255, 220, 120), q - d * 30, q, 9)
+        pygame.draw.circle(screen, (80, 240, 220) if rk.reflected else (255, 130, 40), q, 12)
+        pygame.draw.circle(screen, (255, 255, 255), q, 12, 2)
 
 # ---- запис відео
 REC_FPS = 30
@@ -841,7 +1022,8 @@ def new_round():
 
 def restart():
     global winner, round_msg, round_timer, medkits, bot_medkits, kills_to_win, bp
-    global boss_hit, survive_t, wave_t, minion_kills
+    global boss_hit, wave_t, minion_kills, boss_phase, boss_r, boss_hearts, waves_left, banner_t
+    global parry_lock_t, parry_flash_t, boss_stun_t
     bp = MODES[mode]
     kills_to_win = bp["kills"]
     if bp["open"] != map_open:
@@ -850,8 +1032,10 @@ def restart():
     player.kills = bot.kills = 0
     medkits = bot_medkits = 1
     boss_hit = False
-    survive_t, wave_t, minion_kills = SURVIVE_TIME, 8.0, 0
-    minions.clear()
+    boss_phase, boss_r, boss_hearts, waves_left, banner_t = 0, R, BOSS_HEARTS, HORDE_EXTRA_WAVES, 0.0
+    parry_lock_t = parry_flash_t = boss_stun_t = 0.0
+    wave_t, minion_kills = 8.0, 0
+    minions.clear(); rockets.clear()
     winner = None
     round_msg = None; round_timer = 0.0
     new_round()
@@ -945,7 +1129,8 @@ while True:
             elif e.key == pygame.K_e:
                 cur = (cur + 1) % len(owned_guns); reload_t = 0.0
             elif e.key == pygame.K_f:
-                use_medkit()
+                if not (boss_phase == 2 and try_parry()):      # поруч ракета — F відбиває її, а не лікує
+                    use_medkit()
         elif state == "play" and e.type == pygame.MOUSEBUTTONDOWN and e.button == 1 and REC_RECT.collidepoint(e.pos):
             toggle_recording()
 
@@ -1017,6 +1202,10 @@ while True:
         if round_timer <= 0:
             round_msg = None
             new_round()          # новий раунд через 2 секунди
+    if banner_t > 0:
+        banner_t -= dt
+        if banner_t <= 0:
+            round_msg = None
 
     if not winner and round_timer <= 0:
         keys = pygame.key.get_pressed()
@@ -1123,12 +1312,14 @@ while True:
             bot.hp = min(100, bot.hp + MEDKIT_HEAL)
             bot_medkits -= 1
 
-        # ----- Режим 6-7: після першого влучання з'являється орда, треба вижити -----
-        if bp["boss"] and boss_hit:
-            survive_t -= dt
+        # ----- Режим Six Seven: орда 6-7, а коли її знищено — мегабос -----
+        parry_lock_t -= dt
+        parry_flash_t -= dt
+        if bp["boss"] and boss_phase == 1:
             wave_t -= dt
-            if wave_t <= 0 and len(minions) < 60:
-                spawn_minions(6)
+            if waves_left > 0 and (wave_t <= 0 or not minions):
+                spawn_minions(HORDE_WAVE)            # наступна хвиля: за таймером або одразу, якщо всіх знищено
+                waves_left -= 1
                 wave_t = 8.0
             touched = False
             for m in minions:
@@ -1150,9 +1341,11 @@ while True:
                 play_sfx("hurt"); hurt_t = 0.25
             if player.hp <= 0:
                 end_match(False)
-            elif survive_t <= 0:
-                coins += 60
-                end_match(True)
+            elif waves_left <= 0 and not minions:
+                start_megaboss()                     # усіх знищено — з'являється мегабос
+        elif bp["boss"] and boss_phase == 2:
+            update_megaboss(dt)
+            update_rockets(dt)
 
         for b in bullets[:]:
             old = b.pos.copy()
@@ -1172,14 +1365,15 @@ while True:
                         minions.remove(hm); minion_kills += 1; coins += 1
                     continue
             target_f = bot if b.owner is player else player
-            if b.pos.distance_to(target_f.pos) < R:
+            if b.pos.distance_to(target_f.pos) < (boss_r if (bp["boss"] and target_f is bot) else R) + b.rad:
                 bullets.remove(b)
-                if bp["boss"] and target_f is bot:   # 6-7 невразливий, але перше влучання кличе орду
+                if bp["boss"] and target_f is bot:   # 6-7 невразливий до куль, але перше влучання кличе орду
                     play_sfx("hit")
-                    if not boss_hit:
+                    if boss_phase == 0:
                         boss_hit = True
+                        boss_phase = 1
                         wave_t = 8.0
-                        spawn_minions(15)
+                        spawn_minions(HORDE_FIRST)
                         play_sfx("horde")
                     continue
                 target_f.hp -= b.dmg
@@ -1209,7 +1403,12 @@ while True:
         q = p - cam
         draw_medkit_icon(int(q.x), int(q.y), 28)
     for b in bullets:
-        pygame.draw.circle(screen, (255, 230, 90), b.pos - cam, 4 if b.dmg > 20 else 3)
+        if b.rad:                               # величезна куля мегабоса
+            q = b.pos - cam
+            pygame.draw.circle(screen, (255, 120, 40), q, b.rad)
+            pygame.draw.circle(screen, (255, 225, 130), q, b.rad, 4)
+        else:
+            pygame.draw.circle(screen, (255, 230, 90), b.pos - cam, 4 if b.dmg > 20 else 3)
     for m in minions:
         q = m.pos - cam
         if -40 < q.x < W + 40 and -40 < q.y < H + 40:
@@ -1219,19 +1418,38 @@ while True:
             screen.blit(mt, mt.get_rect(center=(q.x, q.y)))
             pygame.draw.rect(screen, (60, 60, 60), (q.x - 14, q.y - 28, 28, 4))
             pygame.draw.rect(screen, (170, 90, 240), (q.x - 14, q.y - 28, 28 * max(0, m.hp) / MINION_HP, 4))
-    bot.draw(bot_face if (bp["ai"] and not bot_aware) else b_aim, cam, "6-7" if bp["boss"] else None)
+    if bp["boss"] and boss_phase == 2:
+        draw_megaboss(cam, b_aim)
+    else:
+        bot.draw(bot_face if (bp["ai"] and not bot_aware) else b_aim, cam, "6-7" if bp["boss"] else None)
     player.draw(p_aim, cam)
+    if bp["boss"] and boss_phase == 2:
+        draw_rockets(cam)
     if walls:
         draw_fog(cam)                           # усе, чого не видно за стінами, закрито темрявою (на відкритій карті туману немає)
 
     if bp["boss"]:
-        hud = "Влуч у 6-7 один раз!" if not boss_hit else f"Вижити: {math.ceil(max(0, survive_t))} с   |   6-7: {len(minions)}"
+        if boss_phase == 0:
+            hud = "Влуч у 6-7 один раз!"
+        elif boss_phase == 1:
+            hud = f"Знищ усіх 6-7: {len(minions) + waves_left * HORDE_WAVE}"
+        else:
+            hud = "МЕГАБОС Six Seven"
     elif mode == "tutorial":
         hud = f"Навчання: {player.kills} / {kills_to_win}"
     else:
         hud = f"Ти {player.kills} : {bot.kills} Бот  (до {kills_to_win})"
     ht = font.render(hud, True, (255, 220, 120) if bp["boss"] else (230, 230, 230))
     screen.blit(ht, ht.get_rect(midtop=(W / 2, 10)))
+    if bp["boss"] and boss_phase == 2:
+        for i in range(BOSS_HEARTS):
+            draw_heart(W / 2 + (i - 1) * 46, 66, 36, i < boss_hearts)
+        if boss_hearts == BOSS_HEARTS:
+            ht2 = small.render("Ракета самонавідна: коли вона в кільці навколо тебе — натисни F, щоб відбити її в боса", True, (255, 255, 255))
+            hb = ht2.get_rect(midbottom=(W / 2 + 230, H - 14)).inflate(30, 16)
+            pygame.draw.rect(screen, (14, 16, 24), hb, border_radius=10)
+            pygame.draw.rect(screen, (90, 200, 110), hb, 2, border_radius=10)
+            screen.blit(ht2, ht2.get_rect(center=hb.center))
     screen.blit(font.render(f"Монети: {coins}", True, (255, 220, 90)), (15, 10))
     # здоров'я
     pygame.draw.rect(screen, (60, 60, 60), (15, 48, 200, 16), border_radius=6)
